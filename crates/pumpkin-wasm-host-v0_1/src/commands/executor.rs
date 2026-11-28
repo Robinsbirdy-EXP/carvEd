@@ -54,10 +54,19 @@ pub struct WasmCommandExecutor {
     pub server: Arc<Server>,
 }
 
+fn run_on_tokio<F: std::future::Future>(runtime: &tokio::runtime::Handle, fut: F) -> F::Output {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::block_in_place(|| runtime.block_on(fut))
+    } else {
+        runtime.block_on(fut)
+    }
+}
+
 impl CommandExecutor for WasmCommandExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let sender = context.source.output.clone();
         let server = self.server.clone();
+        let runtime = self.server.runtime.clone();
         let consumed_args = build_consumed_args_from_context(context);
         let handler_id = self.handler_id;
         let function = {
@@ -65,59 +74,57 @@ impl CommandExecutor for WasmCommandExecutor {
             plugin.func_handle_command()
         };
 
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                self.plugin
-                    .store
-                    .call_guest(move |mut guest| {
-                        Box::pin(async move {
-                            let (sender_resource, server_resource, args_resource) =
-                                guest.with(|mut store| {
-                                    let sender_resource = store.data_mut().add(sender)?;
-                                    let server_resource = match store.data_mut().add(server) {
-                                        Ok(resource) => resource,
-                                        Err(error) => {
-                                            store.data_mut().discard(sender_resource);
-                                            return Err(error);
-                                        }
-                                    };
-                                    let args_resource = match store.data_mut().add(consumed_args) {
-                                        Ok(resource) => resource,
-                                        Err(error) => {
-                                            store.data_mut().discard(sender_resource);
-                                            store.data_mut().discard(server_resource);
-                                            return Err(error);
-                                        }
-                                    };
-                                    Ok::<_, wasmtime::Error>((
-                                        sender_resource,
-                                        server_resource,
-                                        args_resource,
-                                    ))
-                                })?;
-
-                            let result = guest
-                                .call(
-                                    function,
-                                    (handler_id, sender_resource, server_resource, args_resource),
-                                )
-                                .await;
-
+        run_on_tokio(&runtime, async {
+            self.plugin
+                .store
+                .call_guest(move |mut guest| {
+                    Box::pin(async move {
+                        let (sender_resource, server_resource, args_resource) =
                             guest.with(|mut store| {
-                                result.map(|(result,)| map_command_result(store.data_mut(), result))
-                            })
+                                let sender_resource = store.data_mut().add(sender)?;
+                                let server_resource = match store.data_mut().add(server) {
+                                    Ok(resource) => resource,
+                                    Err(error) => {
+                                        store.data_mut().discard(sender_resource);
+                                        return Err(error);
+                                    }
+                                };
+                                let args_resource = match store.data_mut().add(consumed_args) {
+                                    Ok(resource) => resource,
+                                    Err(error) => {
+                                        store.data_mut().discard(sender_resource);
+                                        store.data_mut().discard(server_resource);
+                                        return Err(error);
+                                    }
+                                };
+                                Ok::<_, wasmtime::Error>((
+                                    sender_resource,
+                                    server_resource,
+                                    args_resource,
+                                ))
+                            })?;
+
+                        let result = guest
+                            .call(
+                                function,
+                                (handler_id, sender_resource, server_resource, args_resource),
+                            )
+                            .await;
+
+                        guest.with(|mut store| {
+                            result.map(|(result,)| map_command_result(store.data_mut(), result))
                         })
                     })
-                    .await
-                    .map_err(|error| {
-                        DISPATCHER_PARSE_EXCEPTION.create_without_context(
-                            TextComponent::text(format!(
-                                "Wasm command failed with following error: {error}"
-                            ))
-                            .color(Color::Named(NamedColor::Red)),
-                        )
-                    })?
-            })
+                })
+                .await
+                .map_err(|error| {
+                    DISPATCHER_PARSE_EXCEPTION.create_without_context(
+                        TextComponent::text(format!(
+                            "Wasm command failed with following error: {error}"
+                        ))
+                        .color(Color::Named(NamedColor::Red)),
+                    )
+                })?
         })
     }
 }
@@ -132,6 +139,7 @@ impl SuggestionProvider for WasmCommandSuggestionProvider {
     fn suggest(&self, context: &CommandContext, builder: SuggestionsBuilder) -> Suggestions {
         let sender = context.source.output.clone();
         let server = self.server.clone();
+        let runtime = self.server.runtime.clone();
         let input = context.input.clone();
         let request = SuggestionRequest {
             input: input.clone(),
@@ -145,65 +153,63 @@ impl SuggestionProvider for WasmCommandSuggestionProvider {
             *plugin.func_handle_command_suggestion().func()
         };
 
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                match self
-                    .plugin
-                    .store
-                    .call_guest(move |mut guest| {
-                        Box::pin(async move {
-                            let (sender_resource, server_resource) = guest.with(|mut store| {
-                                let sender_resource = store.data_mut().add(sender)?;
-                                let server_resource = match store.data_mut().add(server) {
-                                    Ok(resource) => resource,
-                                    Err(error) => {
-                                        store.data_mut().discard(sender_resource);
-                                        return Err(error);
+        run_on_tokio(&runtime, async {
+            match self
+                .plugin
+                .store
+                .call_guest(move |mut guest| {
+                    Box::pin(async move {
+                        let (sender_resource, server_resource) = guest.with(|mut store| {
+                            let sender_resource = store.data_mut().add(sender)?;
+                            let server_resource = match store.data_mut().add(server) {
+                                Ok(resource) => resource,
+                                Err(error) => {
+                                    store.data_mut().discard(sender_resource);
+                                    return Err(error);
+                                }
+                            };
+                            Ok::<_, wasmtime::Error>((sender_resource, server_resource))
+                        })?;
+                        let response = guest
+                            .call_func::<(
+                                u32,
+                                Resource<CommandSender>,
+                                Resource<crate::pumpkin::plugin::server::Server>,
+                                SuggestionRequest,
+                            ), (CommandSuggestions,)>(
+                                function,
+                                (handler_id, sender_resource, server_resource, request),
+                            )
+                            .await
+                            .map(|(response,)| response);
+                        guest.with(|mut store| {
+                            response.map(|response| {
+                                let mut builder = builder;
+                                for suggestion in response.values {
+                                    if let Some(tooltip) = suggestion.tooltip {
+                                        let text = store
+                                            .data_mut()
+                                            .take(tooltip)
+                                            .expect("Invalid text component");
+                                        builder =
+                                            builder.suggest_with_tooltip(suggestion.value, text);
+                                    } else {
+                                        builder = builder.suggest(suggestion.value);
                                     }
-                                };
-                                Ok::<_, wasmtime::Error>((sender_resource, server_resource))
-                            })?;
-                            let response = guest
-                                .call_func::<(
-                                    u32,
-                                    Resource<CommandSender>,
-                                    Resource<crate::pumpkin::plugin::server::Server>,
-                                    SuggestionRequest,
-                                ), (CommandSuggestions,)>(
-                                    function,
-                                    (handler_id, sender_resource, server_resource, request),
-                                )
-                                .await
-                                .map(|(response,)| response);
-                            guest.with(|mut store| {
-                                response.map(|response| {
-                                    let mut builder = builder;
-                                    for suggestion in response.values {
-                                        if let Some(tooltip) = suggestion.tooltip {
-                                            let text = store
-                                                .data_mut()
-                                                .take(tooltip)
-                                                .expect("Invalid text component");
-                                            builder = builder
-                                                .suggest_with_tooltip(suggestion.value, text);
-                                        } else {
-                                            builder = builder.suggest(suggestion.value);
-                                        }
-                                    }
-                                    builder.build()
-                                })
+                                }
+                                builder.build()
                             })
                         })
                     })
-                    .await
-                {
-                    Ok(suggestions) => suggestions,
-                    Err(error) => {
-                        tracing::error!("Wasm command suggestion failed: {error}");
-                        Suggestions::empty()
-                    }
+                })
+                .await
+            {
+                Ok(suggestions) => suggestions,
+                Err(error) => {
+                    tracing::error!("Wasm command suggestion failed: {error}");
+                    Suggestions::empty()
                 }
-            })
+            }
         })
     }
 }
