@@ -618,11 +618,26 @@ impl pumpkin::plugin::world::HostWorld for PluginHostState {
         let world_provider = world_res.clone();
         let pos = pumpkin_util::math::vector2::Vector2::new(x, z);
 
-        let chunk = world_provider
+        let chunk = if let Some(chunk) = world_provider
             .level
             .loaded_chunks
             .get(&pos)
-            .map(|c| c.value().clone());
+            .map(|c| c.value().clone())
+        {
+            Some(chunk)
+        } else if let Some(runtime) = self.server.as_ref().map(|s| s.runtime.clone()) {
+            let level = world_provider.level.clone();
+            let fut = async move { level.get_or_fetch_chunk(pos, Arc::clone).await };
+            let loaded = if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::task::block_in_place(|| runtime.block_on(fut))
+            } else {
+                runtime.block_on(fut)
+            };
+            Some(loaded)
+        } else {
+            None
+        };
+
         if let Some(chunk) = chunk {
             let res = self.add((world_provider, std::sync::Arc::downgrade(&chunk)))?;
             Ok(Some(res))
