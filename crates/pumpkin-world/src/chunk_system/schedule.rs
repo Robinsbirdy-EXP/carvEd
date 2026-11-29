@@ -1117,6 +1117,23 @@ impl GenerationSchedule {
                 self.drop_node(holder.occupied);
                 holder.occupied = NodeKey::null();
 
+                // If a live chunk was already inserted into `public_chunk_map` out-of-band
+                // (e.g. via `Level::get_or_fetch_chunk` from plugins/SchematicPaste or CoW),
+                // adopt it instead of overwriting it with a stale disk read or empty proto chunk.
+                if !holder.public
+                    && let Some(existing) =
+                        self.public_chunk_map.get(&pos).map(|c| c.value().clone())
+                {
+                    self.apply_lighting_override(&existing);
+                    holder.current_stage = StagedChunkEnum::Full;
+                    holder.public = true;
+                    self.listener.process_new_chunk(pos, &existing);
+                    holder.chunk = Some(Chunk::Level(existing));
+                    self.chunk_map.insert(pos, holder);
+                    self.check_waiting_tasks();
+                    return;
+                }
+
                 match &chunk {
                     Chunk::Level(data) => {
                         self.apply_lighting_override(data);
@@ -1189,26 +1206,26 @@ impl GenerationSchedule {
                                     self.listener.process_new_chunk(new_pos, &chunk);
                                     holder.chunk = Some(Chunk::Level(chunk));
                                 } else {
-                                    holder.chunk = Some(Chunk::Level(chunk));
-                                    let result = self.publish_chunk(new_pos, public_chunk);
-                                    holder.public = true;
-                                    if result.is_some() {
-                                        warn!(
-                                            "public_chunk_map.insert returned existing chunk for {new_pos:?}"
-                                        );
-                                    }
-                                    if let Some(pc) = self.public_chunk_map.get(&new_pos) {
-                                        trace!(
-                                            "Notifying players: new chunk at {:?} (generation complete)",
-                                            new_pos
-                                        );
-                                        self.listener.process_new_chunk(new_pos, &pc);
+                                    // Adopt an already-published chunk (e.g. loaded and mutated via
+                                    // `Level::get_or_fetch_chunk` from plugins or CoW) instead of
+                                    // overwriting it with a freshly generated empty chunk.
+                                    let final_chunk = if let Some(existing) = self
+                                        .public_chunk_map
+                                        .get(&new_pos)
+                                        .map(|c| c.value().clone())
+                                    {
+                                        existing
                                     } else {
-                                        error!(
-                                            "CRITICAL: Failed to retrieve chunk {:?} from public_chunk_map immediately after insert!",
-                                            new_pos
-                                        );
-                                    }
+                                        let _ = self.publish_chunk(new_pos, public_chunk);
+                                        chunk
+                                    };
+                                    holder.chunk = Some(Chunk::Level(final_chunk.clone()));
+                                    holder.public = true;
+                                    trace!(
+                                        "Notifying players: new chunk at {:?} (generation complete)",
+                                        new_pos
+                                    );
+                                    self.listener.process_new_chunk(new_pos, &final_chunk);
                                 }
                             } else {
                                 self.drop_satisfied_tasks(&mut holder, stage);
