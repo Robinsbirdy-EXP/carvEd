@@ -742,6 +742,66 @@ impl Server {
         Ok(())
     }
 
+    pub fn cow_set_world_generator(&self, world_name: &str, generator: &str) -> Result<(), String> {
+        let world = self
+            .worlds
+            .load()
+            .iter()
+            .find(|w| w.get_world_name() == world_name)
+            .cloned()
+            .ok_or_else(|| format!("World '{world_name}' not found"))?;
+
+        let seed = world.level.seed;
+        let dim = world.dimension.clone();
+        let world_gen = match generator.to_ascii_lowercase().as_str() {
+            "void" => pumpkin_world::generation::generator::WorldGenerator::Flat(Box::new(
+                pumpkin_world::generation::generator::flat::FlatGenerator::new(
+                    seed,
+                    dim,
+                    Vec::new(),
+                    "minecraft:the_void".to_string(),
+                ),
+            )),
+            "flat" => pumpkin_world::generation::generator::WorldGenerator::Flat(Box::new(
+                pumpkin_world::generation::generator::flat::FlatGenerator::new(
+                    seed,
+                    dim,
+                    vec![
+                        pumpkin_world::generation::generator::FlatLayer {
+                            block: "bedrock".to_string(),
+                            height: 1,
+                        },
+                        pumpkin_world::generation::generator::FlatLayer {
+                            block: "dirt".to_string(),
+                            height: 3,
+                        },
+                        pumpkin_world::generation::generator::FlatLayer {
+                            block: "grass_block".to_string(),
+                            height: 1,
+                        },
+                    ],
+                    "minecraft:plains".to_string(),
+                ),
+            )),
+            "normal" | "vanilla" | "default" => {
+                pumpkin_world::generation::generator::WorldGenerator::Noise(Box::new(
+                    <pumpkin_world::generation::generator::VanillaGenerator as pumpkin_world::generation::generator::GeneratorInit>::new(
+                        seed,
+                        dim,
+                    ),
+                ))
+            }
+            _ => {
+                return Err(format!(
+                    "Unknown generator '{generator}'. Expected 'void', 'flat', or 'normal'"
+                ));
+            }
+        };
+
+        world.level.set_world_gen(Arc::new(world_gen));
+        Ok(())
+    }
+
     pub fn save_world_info(&self) -> Result<(), WorldInfoError> {
         let level_data = self.level_info.load();
         self.world_info_writer

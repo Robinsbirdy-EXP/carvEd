@@ -12,5 +12,9 @@ interface cow-world {
 
     /// Destroys an active CoW world instance and unloads its world.
     destroy-instance: func(instance-id: string) -> result<_, string>;
+
+    /// Sets a native Rust world generator ("void", "flat", or "normal") on a loaded world
+    /// without WASM chunk callbacks (deadlock-free and fast).
+    set-world-generator: func(world-name: string, generator: string) -> result<_, string>;
 }
 

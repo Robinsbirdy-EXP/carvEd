@@ -533,6 +533,18 @@ impl pumpkin::plugin::cow_world::Host for PluginHostState {
             .ok_or_else(|| wasmtime::Error::msg("Server not available"))?;
         Ok(server.cow_destroy_instance(&instance_id))
     }
+
+    fn set_world_generator(
+        &mut self,
+        world_name: String,
+        generator: String,
+    ) -> wasmtime::Result<Result<(), String>> {
+        let server = self
+            .server
+            .as_ref()
+            .ok_or_else(|| wasmtime::Error::msg("Server not available"))?;
+        Ok(server.cow_set_world_generator(&world_name, &generator))
+    }
 }
 
 pub fn add_to_linker(linker: &mut Linker<PluginHostState>) -> wasmtime::Result<()> {
