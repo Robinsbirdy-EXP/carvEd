@@ -259,6 +259,7 @@ impl ActiveChunk {
             dirty: AtomicBool::new(self.dirty),
             inhabited_time: AtomicU64::new(0),
             custom_data: std::sync::Mutex::new(NbtCompound::new()),
+            preserved_tags: std::sync::Mutex::new(NbtCompound::new()),
         });
 
         self.live_chunk = Some(Arc::clone(&chunk_data));
@@ -710,7 +711,7 @@ mod tests {
             let inst = CoWWorldInstance::spawn_from_template(template_name, &instance_id)
                 .expect("spawn instance");
             let chunk_ref = inst.get_chunk(target_pos).expect("chunk exists");
-            for sec_idx in 0..24 {
+            for (sec_idx, section) in chunk_ref.sections.iter().enumerate().take(24) {
                 let expected_ptr = Arc::as_ptr(
                     &template_arc
                         .chunks
@@ -719,7 +720,7 @@ mod tests {
                         .sections[sec_idx],
                 );
                 assert_eq!(
-                    Arc::as_ptr(&chunk_ref.sections[sec_idx]),
+                    Arc::as_ptr(section),
                     expected_ptr,
                     "instance #{i} section {sec_idx} must share exact template pointer"
                 );
