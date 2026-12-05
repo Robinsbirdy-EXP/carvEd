@@ -2097,6 +2097,13 @@ impl LivingEntity {
         let entity_bb = self.entity.bounding_box.load();
         let mut own_team: Option<Option<crate::world::scoreboard::Team>> = None;
 
+        let self_player = dyn_self.get_player();
+        let has_teams = world
+            .scoreboard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .has_teams();
+
         let pushable: Vec<Arc<dyn EntityBase>> = world
             .get_all_at_box(&entity_bb)
             .into_iter()
@@ -2107,6 +2114,16 @@ impl LivingEntity {
                     || !entity.is_pushable()
                 {
                     return false;
+                }
+                // Hidden players (e.g. spawn-radius invisibility or hide-players toggle)
+                // must not collide, push, or trigger entity cramming against each other.
+                if let (Some(sp), Some(op)) = (self_player, entity.get_player())
+                    && (!sp.can_see(&op.gameprofile.id) || !op.can_see(&sp.gameprofile.id))
+                {
+                    return false;
+                }
+                if !has_teams {
+                    return true;
                 }
                 let own = own_team.get_or_insert_with(|| dyn_self.get_team());
                 is_allowed_by_team_rules(own.as_ref(), entity.get_team().as_ref())

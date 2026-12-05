@@ -192,6 +192,11 @@ impl Scoreboard {
     }
 
     #[must_use]
+    pub fn has_teams(&self) -> bool {
+        !self.teams.is_empty()
+    }
+
+    #[must_use]
     pub fn get_team(&self, name: &str) -> Option<&Team> {
         self.teams.get(name)
     }
