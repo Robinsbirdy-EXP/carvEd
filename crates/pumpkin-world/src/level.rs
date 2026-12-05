@@ -61,6 +61,12 @@ pub type EntitySaver = LevelFileIO<ChunkEntityData>;
 
 pub trait CoWBackend: Send + Sync {
     fn fetch_chunk(&self, pos: Vector2<i32>) -> Option<SyncChunk>;
+    /// Called BEFORE mutating blocks in `pos`. If `pos` is currently sharing an immutable
+    /// template `SyncChunk`, clones a private writable `SyncChunk` for this instance and
+    /// returns `Some(private_chunk)` so `Level::loaded_chunks` can swap it in.
+    fn ensure_writable_chunk(&self, _pos: Vector2<i32>) -> Option<SyncChunk> {
+        None
+    }
     fn on_chunk_mutated(&self, pos: Vector2<i32>, section_idx: usize, chunk: &SyncChunk);
 }
 
@@ -913,6 +919,7 @@ impl Level {
         if let Some(cow) = self.cow_backend.load().as_ref()
             && let Some(chunk) = cow.fetch_chunk(pos)
         {
+            self.apply_lighting_override_if_needed(&chunk);
             return chunk;
         }
 
@@ -1100,12 +1107,54 @@ impl Level {
         id.unwrap_or(Block::VOID_AIR.default_state.id)
     }
 
+    /// Ensures that `pos` in a CoW world is backed by a private writable `SyncChunk`
+    /// before mutating its blocks (copy-on-write on first block write).
+    pub fn ensure_cow_writable(&self, pos: Vector2<i32>) {
+        if let Some(cow) = self.cow_backend.load().as_ref()
+            && let Some(private_chunk) = cow.ensure_writable_chunk(pos)
+        {
+            self.loaded_chunks.insert(pos, private_chunk);
+        }
+    }
+
+    /// Applies the level's lighting override (`Full` / `Dark`) to a chunk if needed.
+    pub fn apply_lighting_override_if_needed(&self, chunk: &SyncChunk) {
+        match self.lighting_config {
+            pumpkin_config::lighting::LightingEngineConfig::Full => {
+                let mut engine = chunk
+                    .light_engine
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for section in &mut engine.block_light {
+                    section.fill(15);
+                }
+                for section in &mut engine.sky_light {
+                    section.fill(15);
+                }
+            }
+            pumpkin_config::lighting::LightingEngineConfig::Dark => {
+                let mut engine = chunk
+                    .light_engine
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for section in &mut engine.block_light {
+                    section.fill(0);
+                }
+                for section in &mut engine.sky_light {
+                    section.fill(0);
+                }
+            }
+            pumpkin_config::lighting::LightingEngineConfig::Default => {}
+        }
+    }
+
     pub fn set_block_state(
         &self,
         position: &BlockPos,
         block_state_id: BlockStateId,
     ) -> BlockStateId {
         let (chunk_coordinate, relative) = position.chunk_and_chunk_relative_position();
+        self.ensure_cow_writable(chunk_coordinate);
         self.read_chunk_sync(&chunk_coordinate, |chunk| {
             let replaced_block_state_id = chunk.set_block_absolute_y(
                 relative.x as usize,

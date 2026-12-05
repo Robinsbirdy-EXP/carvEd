@@ -3,8 +3,14 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 use std::num::NonZero;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, LazyLock, Weak};
 use tracing::warn;
+
+/// Global encoded chunk packet cache keyed by `Arc::as_ptr(&chunk) as usize`.
+/// Because unmodified CoW world instances share the exact same `Arc<ChunkData>`,
+/// all instances also share the exact same serialized `Bytes` packet (0 duplicate RAM & 0 re-encoding).
+static SHARED_ENCODED_CHUNKS: LazyLock<dashmap::DashMap<usize, EncodedChunk>> =
+    LazyLock::new(dashmap::DashMap::new);
 
 use crate::net::java::chunk_data::CChunkData;
 use pumpkin_data::packet::CURRENT_MC_VERSION;
@@ -524,10 +530,16 @@ impl ChunkSender {
             .par_iter()
             .filter_map(|candidate| {
                 let pos = candidate.position;
+                let chunk_ptr_key = Arc::as_ptr(&candidate.chunk) as usize;
                 if let Some(cached) = cache.get(&pos)
                     && cached.is_fresh_for(candidate)
                 {
                     return Some(cached.value().clone());
+                }
+                if let Some(shared) = SHARED_ENCODED_CHUNKS.get(&chunk_ptr_key)
+                    && shared.is_fresh_for(candidate)
+                {
+                    return Some(shared.value().clone());
                 }
 
                 let chunk = &candidate.chunk;
@@ -550,7 +562,12 @@ impl ChunkSender {
                     payload: Bytes::from(chunk_buf),
                     chunk_ref: Arc::downgrade(chunk),
                 };
-                cache.insert(pos, encoded.clone());
+                if Arc::strong_count(chunk) > 2 {
+                    // Shared across multiple CoW worlds -> cache globally instead of per-world!
+                    SHARED_ENCODED_CHUNKS.insert(chunk_ptr_key, encoded.clone());
+                } else {
+                    cache.insert(pos, encoded.clone());
+                }
                 Some(encoded)
             })
             .collect()

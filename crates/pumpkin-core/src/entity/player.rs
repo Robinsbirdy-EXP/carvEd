@@ -5071,6 +5071,49 @@ impl Player {
                     .clone();
                 match self.client.as_ref() {
                     ClientPlatform::Java(java) => {
+                        // When teleporting between two different worlds that share the same dimension
+                        // (e.g. Overworld -> Overworld CoW lobby instances), Java Edition clients do NOT
+                        // fully recreate `ClientLevel`, `ViewArea`, or `SectionOcclusionGraph` on a single
+                        // same-dimension `CRespawn`, causing either a 30s `ReceivingLevelScreen` stall or
+                        // a broken occlusion graph (invisible center chunk + everything behind it).
+                        // Sending a dummy alternate-dimension `CRespawn` first forces a clean client reset.
+                        if current_world.dimension.minecraft_name
+                            == new_world.dimension.minecraft_name
+                        {
+                            let dummy_dim = if new_world.dimension.minecraft_name
+                                == Dimension::OVERWORLD.minecraft_name
+                            {
+                                Dimension::THE_NETHER
+                            } else {
+                                Dimension::OVERWORLD
+                            };
+                            let dummy_packet = CRespawn::new(
+                                PlayerSpawnData::new(
+                                    dummy_dim,
+                                    biome::hash_seed(new_world.level.seed.0.wrapping_add(1)),
+                                    self.gamemode.load() as u8,
+                                    self.previous_gamemode
+                                        .load()
+                                        .unwrap_or(self.gamemode.load())
+                                        as i8,
+                                    false,
+                                    new_world.is_flat(),
+                                    last_death_location.clone(),
+                                    VarInt(
+                                        self.get_entity()
+                                            .portal_cooldown
+                                            .load(Ordering::Relaxed)
+                                            as i32,
+                                    ),
+                                    new_world.sea_level.into(),
+                                ),
+                                CRespawn::KEEP_ALL_DATA,
+                            );
+                            if let Ok(data) = java.serialize_packet(&dummy_packet) {
+                                java.send_packet_now(data).await;
+                            }
+                        }
+
                         let packet = CRespawn::new(
                             PlayerSpawnData::new(
                                 new_world.dimension.clone(),

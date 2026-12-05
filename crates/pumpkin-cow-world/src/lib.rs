@@ -12,7 +12,7 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     sync::{
-        Arc, LazyLock,
+        Arc, LazyLock, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -77,6 +77,8 @@ pub struct TemplateChunk {
     pub block_entities: Arc<FxHashMap<BlockPos, NbtCompound>>,
     /// Optional pre-baked network chunk packet bytes.
     pub cached_packet: Option<Bytes>,
+    /// Shared immutable `SyncChunk` reused by all unmodified CoW instances (zero-copy RAM).
+    pub shared_live_chunk: Arc<OnceLock<SyncChunk>>,
 }
 
 impl TemplateChunk {
@@ -99,7 +101,39 @@ impl TemplateChunk {
             status: ChunkStatus::Full,
             block_entities: Arc::new(FxHashMap::default()),
             cached_packet: None,
+            shared_live_chunk: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Returns the shared immutable `SyncChunk` for this template chunk, creating it once
+    /// and sharing the exact same `Arc<ChunkData>` (including `ChunkLight` and `ChunkHeightmaps`)
+    /// across all unmodified CoW world instances.
+    #[must_use]
+    pub fn get_or_create_shared_live_chunk(&self) -> SyncChunk {
+        Arc::clone(self.shared_live_chunk.get_or_init(|| {
+            let section = ChunkSections::from_arc_palettes(
+                self.sections.clone().into_boxed_slice(),
+                self.biome_sections.clone().into_boxed_slice(),
+                self.min_y,
+            );
+            Arc::new(ChunkData {
+                section,
+                heightmap: std::sync::Mutex::new(self.heightmap.clone()),
+                x: self.pos.x,
+                z: self.pos.y,
+                block_ticks: ChunkTickScheduler::default(),
+                fluid_ticks: ChunkTickScheduler::default(),
+                pending_block_entities: std::sync::Mutex::new((*self.block_entities).clone()),
+                light_engine: std::sync::Mutex::new(self.light_engine.clone()),
+                light_populated: AtomicBool::new(self.light_populated),
+                status: self.status,
+                blending_data: None,
+                dirty: AtomicBool::new(false),
+                inhabited_time: AtomicU64::new(0),
+                custom_data: std::sync::Mutex::new(NbtCompound::new()),
+                preserved_tags: std::sync::Mutex::new(NbtCompound::new()),
+            })
+        }))
     }
 
     /// Creates a [`TemplateChunk`] from an existing [`ChunkData`] by cloning only `Arc` section
@@ -150,6 +184,7 @@ impl TemplateChunk {
             status: chunk.status,
             block_entities: Arc::new(block_entities),
             cached_packet: None,
+            shared_live_chunk: Arc::new(OnceLock::new()),
         }
     }
 }
@@ -496,15 +531,28 @@ impl CoWWorldInstance {
         let reset_positions: Vec<ChunkPos> = dirty_guard.drain().collect();
         drop(dirty_guard);
 
+        let bound_level = self.bound_level.read().clone();
         for &pos in &reset_positions {
             if let Some(template_chunk) = self.template.chunks.get(&pos) {
                 if let Some(mut active_chunk) = self.chunks.get_mut(&pos) {
                     active_chunk.restore_from_template(template_chunk.value());
+                    active_chunk.live_chunk = None;
+                }
+                if let Some(level) = &bound_level {
+                    level
+                        .loaded_chunks
+                        .insert(pos, template_chunk.value().get_or_create_shared_live_chunk());
                 }
             } else if let Some(mut active_chunk) = self.chunks.get_mut(&pos) {
                 let empty_tpl =
                     TemplateChunk::new(pos, self.template.num_sections, self.template.min_y);
                 active_chunk.restore_from_template(&empty_tpl);
+                active_chunk.live_chunk = None;
+                if let Some(level) = &bound_level {
+                    level
+                        .loaded_chunks
+                        .insert(pos, ChunkData::empty_sync(pos.x, pos.y));
+                }
             }
         }
 
@@ -520,22 +568,42 @@ impl CoWWorldInstance {
 
 impl CoWBackend for CoWWorldInstance {
     fn fetch_chunk(&self, pos: Vector2<i32>) -> Option<SyncChunk> {
+        // If this instance already has a private/mutated chunk, return it.
         if let Some(mut active) = self.chunks.get_mut(&pos) {
-            let tpl = self.template.chunks.get(&pos);
-            return Some(active.get_or_create_live_chunk(tpl.as_deref()));
+            if active.dirty || active.live_chunk.is_some() {
+                let tpl = self.template.chunks.get(&pos);
+                return Some(active.get_or_create_live_chunk(tpl.as_deref()));
+            }
         }
 
+        // Unmodified template chunk: share the exact same `Arc<ChunkData>` across all instances!
         if let Some(tpl) = self.template.chunks.get(&pos) {
-            let mut active = ActiveChunk::from_template(tpl.value());
-            let live = active.get_or_create_live_chunk(Some(tpl.value()));
-            self.chunks.insert(pos, active);
-            return Some(live);
+            return Some(tpl.value().get_or_create_shared_live_chunk());
         }
 
-        let mut active = ActiveChunk::empty(pos, self.template.num_sections, self.template.min_y);
-        let live = active.get_or_create_live_chunk(None);
+        // Empty void chunk outside template bounds: return lightweight empty chunk without polluting `self.chunks`.
+        Some(ChunkData::empty_sync(pos.x, pos.y))
+    }
+
+    fn ensure_writable_chunk(&self, pos: Vector2<i32>) -> Option<SyncChunk> {
+        if let Some(active) = self.chunks.get(&pos)
+            && active.dirty
+            && active.live_chunk.is_some()
+        {
+            return None;
+        }
+
+        let tpl = self.template.chunks.get(&pos);
+        let mut active = if let Some(t) = tpl.as_deref() {
+            ActiveChunk::from_template(t)
+        } else {
+            ActiveChunk::empty(pos, self.template.num_sections, self.template.min_y)
+        };
+        active.dirty = true;
+        let private_live = active.get_or_create_live_chunk(tpl.as_deref());
         self.chunks.insert(pos, active);
-        Some(live)
+        self.dirty_chunks.lock().insert(pos);
+        Some(private_live)
     }
 
     fn on_chunk_mutated(&self, pos: Vector2<i32>, section_idx: usize, chunk: &SyncChunk) {

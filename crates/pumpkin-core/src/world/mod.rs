@@ -5953,6 +5953,7 @@ impl World {
         condition: impl Fn(BlockStateId) -> bool,
     ) -> Option<BlockStateId> {
         let (chunk_coordinate, relative) = position.chunk_and_chunk_relative_position();
+        self.level.ensure_cow_writable(chunk_coordinate);
         self.level
             .read_chunk_sync(&chunk_coordinate, |chunk| {
                 let replaced_block_state_id = chunk.set_block_absolute_y_if(
