@@ -515,8 +515,28 @@ impl Server {
             }
         } else {
             info!(
-                "Skipping default world loading (load_default_worlds = false); worlds will be provided by plugins/CoW."
+                "Skipping default Overworld/Nether/End loading (load_default_worlds = false); initializing lightweight empty void world."
             );
+            let config = Arc::new(server.advanced_config.world.clone());
+            let dim = server
+                .datapack_manager
+                .with_dimension_type_attributes(Dimension::OVERWORLD);
+            let level = Level::from_root_folder_cow(
+                &config,
+                world_path.clone(),
+                seed,
+                dim.clone(),
+            );
+            let world = Arc::new(World::load(
+                level.clone(),
+                server.level_info.clone(),
+                dim,
+                block_registry.clone(),
+                Arc::downgrade(&server),
+            ));
+            let portal: Arc<dyn WorldPortalExt> = Arc::new(WorldPortal(world.clone()));
+            level.world_portal.store(Arc::new(Some(portal)));
+            worlds_vec.push(world);
         }
 
         // TODO: Refactor startup to share the resolved Overworld generator with these callbacks
@@ -536,10 +556,12 @@ impl Server {
 
         info!("All worlds loaded successfully.");
 
-        let source = crate::command::CommandSender::Console.into_source(&server);
-        let _ = server
-            .datapack_manager
-            .execute_function(&server, &source, "#minecraft:load");
+        if !server.worlds.load().is_empty() {
+            let source = crate::command::CommandSender::Console.into_source(&server);
+            let _ = server
+                .datapack_manager
+                .execute_function(&server, &source, "#minecraft:load");
+        }
 
         Ok(server)
     }
