@@ -53,7 +53,26 @@ impl JavaClient {
             player_screen_handler.send_content_updates();
             drop(player_screen_handler);
         } else if is_negative && is_legal {
-            // Item drop
+            // Item drop — fire PlayerDropItemEvent so plugins can cancel creative drops too.
+            if !item_stack.is_empty()
+                && let Some(server) = player.world().server.upgrade()
+            {
+                let mut drop_event =
+                    crate::plugin::api::events::player::player_drop_item::PlayerDropItemEvent::new(
+                        player.clone(),
+                        item_stack.item.registry_key.to_string(),
+                        item_stack.item_count,
+                    );
+                drop_event = server.plugin_manager.fire_blocking(&server, drop_event);
+                if drop_event.cancelled {
+                    let mut player_screen_handler = player
+                        .player_screen_handler
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    player_screen_handler.sync_state();
+                    return Ok(());
+                }
+            }
             player.drop_item(item_stack);
         }
         Ok(())

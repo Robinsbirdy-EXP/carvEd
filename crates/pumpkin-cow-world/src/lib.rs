@@ -12,7 +12,7 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     sync::{
-        Arc, LazyLock, OnceLock,
+        Arc, LazyLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -56,91 +56,80 @@ pub static INSTANCES: LazyLock<DashMap<String, Arc<CoWWorldInstance>>> =
     LazyLock::new(DashMap::new);
 
 /// Immutable template representation of a single chunk.
+///
+/// Stores a single shared `SyncChunk` (`Arc<ChunkData>`) so `ChunkLight`, `ChunkHeightmaps`,
+/// and `block_entities` are NEVER duplicated between the template and live CoW instances.
 #[derive(Clone)]
 pub struct TemplateChunk {
     pub pos: ChunkPos,
-    /// Immutable `Arc`-wrapped 16x16x16 subchunk block sections.
+    /// Immutable `Arc`-wrapped 16x16x16 subchunk block sections (shared with `shared_live_chunk`).
     pub sections: Vec<Arc<SubChunk>>,
-    /// Immutable `Arc`-wrapped biome sections.
+    /// Immutable `Arc`-wrapped biome sections (shared with `shared_live_chunk`).
     pub biome_sections: Vec<Arc<BiomePalette>>,
     /// Minimum Y coordinate of the chunk (e.g., `-64`).
     pub min_y: i32,
-    /// Initial heightmaps snapshot.
-    pub heightmap: ChunkHeightmaps,
-    /// Initial lighting snapshot.
-    pub light_engine: ChunkLight,
-    /// Initial light populated flag.
-    pub light_populated: bool,
-    /// Chunk status (`ChunkStatus::Full`).
-    pub status: ChunkStatus,
     /// Initial block entities serialized as NBT compounds.
     pub block_entities: Arc<FxHashMap<BlockPos, NbtCompound>>,
     /// Optional pre-baked network chunk packet bytes.
     pub cached_packet: Option<Bytes>,
-    /// Shared immutable `SyncChunk` reused by all unmodified CoW instances (zero-copy RAM).
-    pub shared_live_chunk: Arc<OnceLock<SyncChunk>>,
+    /// Single shared immutable `SyncChunk` reused by all unmodified CoW instances (zero-copy RAM).
+    pub shared_live_chunk: SyncChunk,
 }
 
 impl TemplateChunk {
     #[must_use]
     pub fn new(pos: ChunkPos, num_sections: usize, min_y: i32) -> Self {
-        let sections = (0..num_sections)
+        let sections: Vec<Arc<SubChunk>> = (0..num_sections)
             .map(|_| Arc::new(SubChunk::default()))
             .collect();
-        let biome_sections = (0..num_sections)
+        let biome_sections: Vec<Arc<BiomePalette>> = (0..num_sections)
             .map(|_| Arc::new(BiomePalette::default()))
             .collect();
+        let section = ChunkSections::from_arc_palettes(
+            sections.clone().into_boxed_slice(),
+            biome_sections.clone().into_boxed_slice(),
+            min_y,
+        );
+        let shared_live_chunk = Arc::new(ChunkData {
+            section,
+            heightmap: std::sync::Mutex::new(ChunkHeightmaps::default()),
+            x: pos.x,
+            z: pos.y,
+            block_ticks: ChunkTickScheduler::default(),
+            fluid_ticks: ChunkTickScheduler::default(),
+            pending_block_entities: std::sync::Mutex::new(FxHashMap::default()),
+            light_engine: std::sync::Mutex::new(ChunkLight::default()),
+            light_populated: AtomicBool::new(true),
+            status: ChunkStatus::Full,
+            blending_data: None,
+            dirty: AtomicBool::new(false),
+            inhabited_time: AtomicU64::new(0),
+            custom_data: std::sync::Mutex::new(NbtCompound::new()),
+            preserved_tags: std::sync::Mutex::new(NbtCompound::new()),
+        });
         Self {
             pos,
             sections,
             biome_sections,
             min_y,
-            heightmap: ChunkHeightmaps::default(),
-            light_engine: ChunkLight::default(),
-            light_populated: true,
-            status: ChunkStatus::Full,
             block_entities: Arc::new(FxHashMap::default()),
             cached_packet: None,
-            shared_live_chunk: Arc::new(OnceLock::new()),
+            shared_live_chunk,
         }
     }
 
-    /// Returns the shared immutable `SyncChunk` for this template chunk, creating it once
-    /// and sharing the exact same `Arc<ChunkData>` (including `ChunkLight` and `ChunkHeightmaps`)
-    /// across all unmodified CoW world instances.
+    /// Returns the shared immutable `SyncChunk` for this template chunk (zero-copy `Arc::clone`).
     #[must_use]
     pub fn get_or_create_shared_live_chunk(&self) -> SyncChunk {
-        Arc::clone(self.shared_live_chunk.get_or_init(|| {
-            let section = ChunkSections::from_arc_palettes(
-                self.sections.clone().into_boxed_slice(),
-                self.biome_sections.clone().into_boxed_slice(),
-                self.min_y,
-            );
-            Arc::new(ChunkData {
-                section,
-                heightmap: std::sync::Mutex::new(self.heightmap.clone()),
-                x: self.pos.x,
-                z: self.pos.y,
-                block_ticks: ChunkTickScheduler::default(),
-                fluid_ticks: ChunkTickScheduler::default(),
-                pending_block_entities: std::sync::Mutex::new((*self.block_entities).clone()),
-                light_engine: std::sync::Mutex::new(self.light_engine.clone()),
-                light_populated: AtomicBool::new(self.light_populated),
-                status: self.status,
-                blending_data: None,
-                dirty: AtomicBool::new(false),
-                inhabited_time: AtomicU64::new(0),
-                custom_data: std::sync::Mutex::new(NbtCompound::new()),
-                preserved_tags: std::sync::Mutex::new(NbtCompound::new()),
-            })
-        }))
+        Arc::clone(&self.shared_live_chunk)
     }
 
-    /// Creates a [`TemplateChunk`] from an existing [`ChunkData`] by cloning only `Arc` section
-    /// pointers (zero deep copy of block or biome palettes).
+    /// Creates a [`TemplateChunk`] by taking ownership of a [`ChunkData`] directly,
+    /// avoiding any clone of `ChunkLight`, `ChunkHeightmaps`, or `block_entities`.
     #[must_use]
-    pub fn from_chunk_data(chunk: &ChunkData) -> Self {
+    pub fn from_chunk_data_owned(chunk: ChunkData) -> Self {
         let pos = ChunkPos::new(chunk.x, chunk.z);
+        let min_y = chunk.section.min_y;
         let sections = chunk
             .section
             .block_sections
@@ -150,6 +139,46 @@ impl TemplateChunk {
             .cloned()
             .collect();
         let biome_sections = chunk
+            .section
+            .biome_sections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect();
+        let block_entities = chunk
+            .pending_block_entities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        chunk.dirty.store(false, Ordering::Relaxed);
+        let shared_live_chunk = Arc::new(chunk);
+
+        Self {
+            pos,
+            sections,
+            biome_sections,
+            min_y,
+            block_entities: Arc::new(block_entities),
+            cached_packet: None,
+            shared_live_chunk,
+        }
+    }
+
+    /// Creates a [`TemplateChunk`] from an existing [`ChunkData`] by cloning only `Arc` section
+    /// pointers (zero deep copy of block or biome palettes).
+    #[must_use]
+    pub fn from_chunk_data(chunk: &ChunkData) -> Self {
+        let pos = ChunkPos::new(chunk.x, chunk.z);
+        let sections: Vec<Arc<SubChunk>> = chunk
+            .section
+            .block_sections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect();
+        let biome_sections: Vec<Arc<BiomePalette>> = chunk
             .section
             .biome_sections
             .read()
@@ -172,19 +201,37 @@ impl TemplateChunk {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let section = ChunkSections::from_arc_palettes(
+            sections.clone().into_boxed_slice(),
+            biome_sections.clone().into_boxed_slice(),
+            chunk.section.min_y,
+        );
+        let shared_live_chunk = Arc::new(ChunkData {
+            section,
+            heightmap: std::sync::Mutex::new(heightmap),
+            x: pos.x,
+            z: pos.y,
+            block_ticks: ChunkTickScheduler::default(),
+            fluid_ticks: ChunkTickScheduler::default(),
+            pending_block_entities: std::sync::Mutex::new(block_entities.clone()),
+            light_engine: std::sync::Mutex::new(light_engine),
+            light_populated: AtomicBool::new(chunk.light_populated.load(Ordering::Relaxed)),
+            status: chunk.status,
+            blending_data: None,
+            dirty: AtomicBool::new(false),
+            inhabited_time: AtomicU64::new(0),
+            custom_data: std::sync::Mutex::new(NbtCompound::new()),
+            preserved_tags: std::sync::Mutex::new(NbtCompound::new()),
+        });
 
         Self {
             pos,
             sections,
             biome_sections,
             min_y: chunk.section.min_y,
-            heightmap,
-            light_engine,
-            light_populated: chunk.light_populated.load(Ordering::Relaxed),
-            status: chunk.status,
             block_entities: Arc::new(block_entities),
             cached_packet: None,
-            shared_live_chunk: Arc::new(OnceLock::new()),
+            shared_live_chunk,
         }
     }
 }
@@ -270,11 +317,18 @@ impl ActiveChunk {
                 )
             },
             |tpl| {
+                let live = &tpl.shared_live_chunk;
                 (
-                    tpl.heightmap.clone(),
-                    tpl.light_engine.clone(),
-                    tpl.light_populated,
-                    tpl.status,
+                    live.heightmap
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
+                    live.light_engine
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
+                    live.light_populated.load(Ordering::Relaxed),
+                    live.status,
                 )
             },
         );
@@ -336,7 +390,12 @@ impl ActiveChunk {
             *live
                 .heightmap
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = template.heightmap.clone();
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = template
+                .shared_live_chunk
+                .heightmap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
             live.pending_block_entities
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -656,8 +715,24 @@ fn read_region_chunks<R: RegionFile>(
             );
             let bytes = R::decode_chunk(raw)?;
             if let Ok(chunk_data) = ChunkData::from_bytes(&bytes, chunk_pos) {
-                template.insert_chunk(TemplateChunk::from_chunk_data(&chunk_data));
-                loaded += 1;
+                // Skip completely empty air chunks (no non-air blocks & no block entities):
+                // CoWWorldInstance::fetch_chunk serves lightweight `ChunkData::empty_sync` for them.
+                let is_empty_air = chunk_data
+                    .section
+                    .block_sections
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .all(|sec| sec.has_only_air())
+                    && chunk_data
+                        .pending_block_entities
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_empty();
+                if !is_empty_air {
+                    template.insert_chunk(TemplateChunk::from_chunk_data_owned(chunk_data));
+                    loaded += 1;
+                }
             }
         }
     }

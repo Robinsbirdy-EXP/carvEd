@@ -359,12 +359,13 @@ impl ChunkData {
                     // `Full` skips the length check `LightContainer::new` makes,
                     // and every reader indexes it up to `ARRAY_SIZE`, so a
                     // short array from disk is dropped instead of stored.
+                    // Compact uniform arrays (all 0x00 or all 0xFF) into `Empty(val)` to save ~2 KB per section.
                     block_lights[index] = block_light
                         .filter(|data| data.len() == LightContainer::ARRAY_SIZE)
-                        .map_or(LightContainer::Empty(0), LightContainer::Full);
+                        .map_or(LightContainer::Empty(0), LightContainer::from_full_compacted);
                     sky_lights[index] = sky_light
                         .filter(|data| data.len() == LightContainer::ARRAY_SIZE)
-                        .map_or(LightContainer::Empty(0), LightContainer::Full);
+                        .map_or(LightContainer::Empty(0), LightContainer::from_full_compacted);
 
                     if let Some(bs_compound) = section_compound.get_compound("block_states") {
                         let data = bs_compound
@@ -1422,6 +1423,23 @@ impl LightContainer {
             Self::ARRAY_SIZE
         );
         Self::Full(data)
+    }
+
+    /// Compacts a uniform 2048-byte light array (e.g. all `0x00` or all `0xFF`) into
+    /// `LightContainer::Empty(val)` so uniform sections consume 0 heap bytes.
+    #[must_use]
+    pub fn from_full_compacted(data: Box<[u8]>) -> Self {
+        if data.len() != Self::ARRAY_SIZE {
+            return Self::Empty(0);
+        }
+        let first = data[0];
+        let lo = first & 0x0F;
+        let hi = first >> 4;
+        if lo == hi && data.iter().all(|&b| b == first) {
+            Self::Empty(lo)
+        } else {
+            Self::Full(data)
+        }
     }
 
     #[must_use]

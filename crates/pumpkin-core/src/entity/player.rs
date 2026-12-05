@@ -6463,6 +6463,21 @@ impl Player {
                 );
             event = server.plugin_manager.fire_blocking(&server, event);
             if event.cancelled {
+                let inv: Arc<dyn Inventory> = self.inventory.clone();
+                let screen_binding = self
+                    .current_screen_handler
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut screen_handler = screen_binding
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let selected_slot = self.inventory.get_selected_slot();
+                if let Some(slot_index) = screen_handler.get_slot_index(&inv, selected_slot as usize)
+                {
+                    // Force-resync the slot because the client optimistically removes the dropped item.
+                    screen_handler.set_received_stack(slot_index, ItemStack::EMPTY.clone());
+                    screen_handler.send_content_updates();
+                }
                 return;
             }
         }
@@ -9261,6 +9276,31 @@ impl InventoryPlayer for Player {
     }
 
     fn drop_item(&self, item: ItemStack, _retain_ownership: bool) {
+        if !item.is_empty()
+            && let Some(server) = self.world().server.upgrade()
+            && let Some(player_arc) = self.world().get_player_by_uuid(self.gameprofile.id)
+        {
+            let mut event =
+                crate::plugin::api::events::player::player_drop_item::PlayerDropItemEvent::new(
+                    player_arc,
+                    item.item.registry_key.to_string(),
+                    item.item_count,
+                );
+            event = server.plugin_manager.fire_blocking(&server, event);
+            if event.cancelled {
+                let mut stack = item;
+                self.inventory.insert_stack_anywhere(&mut stack);
+                let screen_binding = self
+                    .current_screen_handler
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut screen_handler = screen_binding
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                screen_handler.sync_state();
+                return;
+            }
+        }
         self.drop_item(item);
     }
 
