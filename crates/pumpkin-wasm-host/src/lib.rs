@@ -4,7 +4,11 @@
 // Not warn event sending macros
 #![allow(unused_labels, deprecated)]
 
-use std::{any::Any, path::Path, sync::Arc};
+use std::{
+    any::Any,
+    path::Path,
+    sync::{Arc, OnceLock},
+};
 
 use pumpkin_core::server::Server;
 use pumpkin_wasm_host_common::{
@@ -66,6 +70,7 @@ pub struct WasmPluginLoader {
     verify_signatures: bool,
     legacy_sync_reentry: LegacySyncReentry,
     task_scheduler: Arc<TaskScheduler>,
+    shared_runtime: OnceLock<Arc<PluginRuntime>>,
 }
 
 impl WasmPluginLoader {
@@ -80,6 +85,7 @@ impl WasmPluginLoader {
             verify_signatures,
             legacy_sync_reentry: LegacySyncReentry::new(),
             task_scheduler: Arc::new(TaskScheduler::new()),
+            shared_runtime: OnceLock::new(),
         }
     }
 }
@@ -89,14 +95,21 @@ impl PluginLoader for WasmPluginLoader {
         Box::pin(async {
             let path = path.to_owned();
 
-            let spawner = Arc::new(TokioSpawner::new(tokio::runtime::Handle::current()));
-            let runtime = PluginRuntime::new(
-                &path,
-                self.legacy_sync_reentry.clone(),
-                Arc::clone(&self.task_scheduler),
-                spawner,
-            )
-            .map_err(|error| LoaderError::WasmInitializationError(Box::new(error)))?;
+            let runtime = if let Some(existing) = self.shared_runtime.get() {
+                Arc::clone(existing)
+            } else {
+                let spawner = Arc::new(TokioSpawner::new(tokio::runtime::Handle::current()));
+                let created = Arc::new(
+                    PluginRuntime::new(
+                        &path,
+                        self.legacy_sync_reentry.clone(),
+                        Arc::clone(&self.task_scheduler),
+                        spawner,
+                    )
+                    .map_err(|error| LoaderError::WasmInitializationError(Box::new(error)))?,
+                );
+                Arc::clone(self.shared_runtime.get_or_init(|| created))
+            };
             let (plugin, metadata) = runtime
                 .init_plugin(&path, self.verify_signatures)
                 .await
