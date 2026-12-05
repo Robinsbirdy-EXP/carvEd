@@ -19,10 +19,25 @@ use std::cmp::{Ordering, max};
 use std::collections::{BinaryHeap, HashMap};
 use std::mem::swap;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, trace, warn};
+
+/// Global shared Rayon thread pool for chunk generation across all worlds.
+/// Prevents spawning up to 16 OS threads (~32-64 MB) per world/CoW instance.
+static SHARED_GENERATION_POOL: LazyLock<(Arc<rayon::ThreadPool>, u16)> = LazyLock::new(|| {
+    let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let gen_threads = (cpus / 2).clamp(2, 16);
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(gen_threads)
+            .thread_name(|i| format!("ChunkGen-{i}"))
+            .build()
+            .expect("Failed to build shared Chunk Generation ThreadPool"),
+    );
+    (pool, (gen_threads * 2) as u16)
+});
 
 /// Minimum time between the dependency garbage collections that level changes cause. Level
 /// changes arrive per ticket change, so this batches them to one tick.
@@ -149,16 +164,10 @@ impl GenerationSchedule {
             io_lock.clone(),
         ));
 
-        let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        let gen_threads = (cpus / 2).clamp(2, 16);
-        let generation_pool = Arc::new(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(gen_threads)
-                .thread_name(|i| format!("ChunkGen-{i}"))
-                .build()
-                .expect("Failed to build Chunk Generation ThreadPool"),
-        );
-        let max_in_flight = (gen_threads * 2) as u16;
+        let (generation_pool, max_in_flight) = {
+            let (pool, max) = &*SHARED_GENERATION_POOL;
+            (Arc::clone(pool), *max)
+        };
 
         let level_sched = level;
         let lighting_config = level_sched.lighting_config;
@@ -665,16 +674,19 @@ impl GenerationSchedule {
             } else {
                 if old_stage == StagedChunkEnum::None {
                     self.unload_chunks.remove(&pos);
-                    if holder.current_stage == StagedChunkEnum::Full && !holder.public {
-                        holder.public = true;
-                        match holder.chunk.as_ref().expect("chunk exists") {
-                            Chunk::Level(chunk) => {
+                    if holder.current_stage == StagedChunkEnum::Full {
+                        if let Some(Chunk::Level(chunk)) = holder.chunk.as_ref() {
+                            if !holder.public {
+                                holder.public = true;
                                 self.apply_lighting_override(chunk);
                                 self.publish_chunk(pos, chunk.clone());
-                                self.listener.process_new_chunk(pos, chunk);
                             }
-                            Chunk::Proto(_) => panic!(),
+                            self.listener.process_new_chunk(pos, chunk);
                         }
+                    }
+                } else if holder.current_stage == StagedChunkEnum::Full && holder.public {
+                    if let Some(Chunk::Level(chunk)) = holder.chunk.as_ref() {
+                        self.listener.process_new_chunk(pos, chunk);
                     }
                 }
                 for i in (effective_old.max(holder.current_stage) as u8 + 1)..=(effective_new as u8)

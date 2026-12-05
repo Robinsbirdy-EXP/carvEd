@@ -656,18 +656,50 @@ impl Server {
     ) -> Result<Arc<World>, String> {
         let instance =
             pumpkin_cow_world::CoWWorldInstance::spawn_from_template(template_name, instance_id)?;
-        let world = self.create_world(instance_id.to_owned(), Dimension::OVERWORLD);
+        let world = self.create_cow_world(instance_id.to_owned(), Dimension::OVERWORLD);
         instance.bind_to_level(&world.level);
+        // Chunks are fetched lazily on demand via `CoWBackend::fetch_chunk` in `worker_logic`
+        // and `Level::fetch_chunk`, avoiding eager deep-cloning of `ChunkLight`/`ChunkHeightmaps`.
+        Ok(world)
+    }
 
-        for entry in &instance.template.chunks {
-            let pos = *entry.key();
-            if let Some(chunk) =
-                pumpkin_world::level::CoWBackend::fetch_chunk(instance.as_ref(), pos)
+    fn create_cow_world(self: &Arc<Self>, name: String, dimension: Dimension) -> Arc<World> {
+        {
+            let worlds = self.worlds.load();
+            if let Some(world) = worlds
+                .iter()
+                .find(|w| w.get_world_name() == name && w.dimension == dimension)
+                .cloned()
             {
-                world.level.loaded_chunks.insert(pos, chunk);
+                return world;
             }
         }
-        Ok(world)
+
+        let world_path = self.basic_config.get_world_path().join(name);
+        let registry = self.block_registry.clone();
+        let l_info = self.level_info.clone();
+        let weak = Arc::downgrade(self);
+        let config = Arc::new(self.advanced_config.world.clone());
+        let seed = self.level_info.load().world_gen_settings.seed;
+
+        let dimension = self
+            .datapack_manager
+            .with_dimension_type_attributes(dimension);
+        let level =
+            pumpkin_world::level::Level::from_root_folder_cow(&config, world_path, seed, dimension.clone());
+        let world: World = World::load(level.clone(), l_info, dimension, registry, weak);
+        let world = Arc::new(world);
+        let portal: Arc<dyn WorldPortalExt> = Arc::new(WorldPortal(world.clone()));
+        level.world_portal.store(Arc::new(Some(portal)));
+        self.worlds.rcu(|worlds| {
+            let mut new_worlds = (**worlds).clone();
+            new_worlds.push(world.clone());
+            new_worlds
+        });
+        let event =
+            crate::plugin::api::events::world::world_init::WorldInitEvent::new(world.clone());
+        self.plugin_manager.fire_blocking(self, event);
+        world
     }
 
     pub fn cow_reset_instance(&self, instance_id: &str) -> Result<u32, String> {

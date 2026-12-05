@@ -358,6 +358,107 @@ impl Level {
         level_ref
     }
 
+    /// Opens a lightweight in-memory Copy-on-Write (CoW) level without allocating Overworld
+    /// noise tables, stronghold caches, or scanning disk region folders.
+    #[must_use]
+    pub fn from_root_folder_cow(
+        level_config: &LevelConfig,
+        root_folder: PathBuf,
+        seed: i64,
+        dimension: Dimension,
+    ) -> Arc<Self> {
+        let level_folder = LevelFolder {
+            root_folder: root_folder.clone(),
+            dim_folder: root_folder.clone(),
+            region_folder: root_folder.join("region"),
+            entities_folder: root_folder.join("entities"),
+            poi_folder: root_folder.join("poi"),
+        };
+
+        let dim_min_y = dimension.min_y;
+        let dim_height = dimension.height;
+        let seed = Seed(seed as u64);
+        let world_gen: Arc<WorldGenerator> = Arc::new(WorldGenerator::Flat(Box::new(
+            crate::generation::generator::flat::FlatGenerator::new(
+                seed,
+                dimension,
+                Vec::new(),
+                "minecraft:the_void".to_string(),
+            ),
+        )));
+
+        let chunk_saver = match &level_config.chunk {
+            ChunkConfig::Linear => Arc::new(ChunkSaver::Linear(ChunkFileManager::new(()))),
+            ChunkConfig::Anvil(config) => {
+                Arc::new(ChunkSaver::Anvil(ChunkFileManager::new(config.clone())))
+            }
+            ChunkConfig::Pump => Arc::new(ChunkSaver::Pump(ChunkFileManager::new(()))),
+        };
+        let entity_saver = match &level_config.chunk {
+            ChunkConfig::Linear => Arc::new(EntitySaver::Linear(ChunkFileManager::new(()))),
+            ChunkConfig::Anvil(config) => {
+                Arc::new(EntitySaver::Anvil(ChunkFileManager::new(config.clone())))
+            }
+            ChunkConfig::Pump => Arc::new(EntitySaver::Pump(ChunkFileManager::new(()))),
+        };
+
+        let pending_entity_generations = Arc::new(DashMap::new());
+        let level_channel = Arc::new(LevelChannel::new());
+        let thread_tracker = Mutex::new(Vec::new());
+        let listener = Arc::new(ChunkListener::new());
+        let rt_handle = OnceLock::new();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let _ = rt_handle.set(handle);
+        }
+
+        let level_ref = Arc::new(Self {
+            seed,
+            world_portal: ArcSwap::new(Arc::new(None)),
+            cow_backend: ArcSwap::new(Arc::new(None)),
+            world_gen: ArcSwap::new(world_gen),
+            level_folder: Arc::new(level_folder),
+            lighting_config: level_config.lighting,
+            light_engine: DynamicLightEngine::new(dim_min_y, dim_min_y + dim_height),
+            chunk_saver,
+            entity_saver,
+            schedule_tick_counts: AtomicU64::new(0),
+            loaded_chunks: Arc::default(),
+            loaded_chunk_changes: Arc::new(SegQueue::new()),
+            loaded_entity_chunks: Arc::default(),
+            chunks_with_scheduled_ticks: Arc::new(dashmap::DashSet::new()),
+            chunk_loading: Mutex::new(ChunkLoading::new(level_channel.clone())),
+            chunk_watchers: Arc::new(DashMap::new()),
+            tasks: TaskTracker::new(),
+            rt_handle,
+            chunk_system_tasks: TaskTracker::new(),
+            cancel_token: CancellationToken::new(),
+            shut_down_chunk_system: AtomicBool::new(false),
+            should_save: AtomicBool::new(false),
+            should_unload: AtomicBool::new(false),
+            save_enabled: AtomicBool::new(false),
+            autosave_ticks: level_config.autosave_ticks,
+            pending_entity_generations,
+            level_channel: level_channel.clone(),
+            thread_tracker,
+            chunk_listener: listener.clone(),
+        });
+
+        // CoW worlds serve chunks directly from RAM via `cow_backend`, so 1 I/O worker suffices.
+        GenerationSchedule::create(
+            1,
+            level_ref.clone(),
+            level_channel,
+            listener,
+            level_ref
+                .thread_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut(),
+        );
+
+        level_ref
+    }
+
     pub fn set_world_gen(&self, generator: Arc<WorldGenerator>) {
         self.world_gen.store(generator);
     }
@@ -816,6 +917,13 @@ impl Level {
         }
 
         let recv = self.chunk_listener.add_single_chunk_listener(pos);
+
+        // Re-check `loaded_chunks` AFTER registering the listener to eliminate the
+        // lost-wakeup race where `GenerationSchedule` published `pos` between
+        // `read_chunk_sync` and `add_single_chunk_listener`.
+        if let Some(chunk) = self.loaded_chunks.get(&pos).map(|c| c.value().clone()) {
+            return chunk;
+        }
 
         {
             let mut lock = self

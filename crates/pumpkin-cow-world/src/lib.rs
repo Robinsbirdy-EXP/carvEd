@@ -400,10 +400,9 @@ impl CoWWorldInstance {
             .map(|entry| Arc::clone(entry.value()))
             .ok_or_else(|| format!("Template '{template_name}' is not loaded in TEMPLATES"))?;
 
-        let chunks = DashMap::with_capacity(template.chunks.len());
-        for entry in &template.chunks {
-            chunks.insert(*entry.key(), ActiveChunk::from_template(entry.value()));
-        }
+        // Lazy chunk table: chunks are materialized from `template` on first access
+        // (`fetch_chunk` / `mutate_chunk_section`), keeping idle CoW instances at O(1) RAM.
+        let chunks = DashMap::new();
 
         let instance = Arc::new(Self {
             instance_id: instance_id.to_owned(),
@@ -426,9 +425,17 @@ impl CoWWorldInstance {
         level.set_cow_backend(Some(backend));
     }
 
-    /// Returns read-only access to the [`ActiveChunk`] at `pos`.
+    /// Returns read-only access to the [`ActiveChunk`] at `pos`, lazily materializing
+    /// an `Arc`-sharing entry from `self.template` on first access.
     #[must_use]
     pub fn get_chunk(&self, pos: ChunkPos) -> Option<Ref<'_, ChunkPos, ActiveChunk>> {
+        if !self.chunks.contains_key(&pos)
+            && let Some(template_chunk) = self.template.chunks.get(&pos)
+        {
+            self.chunks
+                .entry(pos)
+                .or_insert_with(|| ActiveChunk::from_template(template_chunk.value()));
+        }
         self.chunks.get(&pos)
     }
 

@@ -4988,14 +4988,16 @@ impl Player {
     }
 
     pub async fn unload_watched_chunks(&self, world: &World) {
-        let radial_chunks = self.watched_section.load().all_chunks_within();
+        let radial_chunks: Vec<_> = self.watched_section.load().all_chunks_within().collect();
         let level = &world.level;
-        let chunks_to_clean = level.mark_chunks_as_not_watched(radial_chunks);
+        let chunks_to_clean = level.mark_chunks_as_not_watched(radial_chunks.iter());
         if !chunks_to_clean.is_empty() {
             world.remove_entities_in_chunks(&chunks_to_clean).await;
             level.clean_entity_chunks(&chunks_to_clean);
         }
-        for chunk in &chunks_to_clean {
+        // Always unload every chunk this player was watching on the client, even when
+        // other players remain in the old world (prevents stale/invisible chunks on same-dimension transfers).
+        for chunk in &radial_chunks {
             self.send_client_packet(&CUnloadChunk::new(chunk.x, chunk.y))
                 .await;
         }
@@ -5047,11 +5049,6 @@ impl Player {
                 let Some(player) = current_world.remove_player(self, false).await else {
                     return;
                 };
-               new_world.players.rcu(|current_list| {
-                    let mut new_list = (**current_list).clone();
-                    new_list.push(player.clone());
-                    new_list
-                });
                 self.unload_watched_chunks(&current_world).await;
 
                 self.change_world_chunks(&current_world.level, &new_world);
@@ -5118,14 +5115,38 @@ impl Player {
                     ClientPlatform::SimulatedPlayer(_) => {}
                 }
 
+                let spawn_block_pos = BlockPos(Vector3::new(
+                    position.x.round() as i32,
+                    position.y.round() as i32,
+                    position.z.round() as i32,
+                ));
+                let bedrock_dimension = match new_world.dimension.minecraft_name {
+                    "minecraft:the_nether" => 1,
+                    "minecraft:the_end" => 2,
+                    _ => 0,
+                };
+                self.send_packet_now_editioned(
+                    &pumpkin_protocol::java::client::play::CPlayerSpawnPosition::new(
+                        spawn_block_pos,
+                        yaw,
+                        pitch,
+                        new_world.dimension.minecraft_name.to_string(),
+                    ),
+                    &pumpkin_protocol::bedrock::client::CSetSpawnPosition {
+                        spawn_position_type:
+                            pumpkin_protocol::bedrock::client::SpawnPositionType::WorldRespawn,
+                        block_position: spawn_block_pos,
+                        dimension_type: bedrock_dimension.into(),
+                        spawn_block_pos,
+                    },
+                )
+                .await;
+
                 self.send_permission_lvl_update();
 
                 player.get_entity().set_pos(position);
                 player.get_entity().set_rotation(yaw, pitch);
                 player.get_entity().last_pos.store(position);
-
-                // Registered after positioning, so spawns carry the new position.
-                new_world.add_arriving_player(&player);
 
                 self.send_abilities_update();
 
@@ -5139,6 +5160,16 @@ impl Player {
 
                 new_world.send_world_info(&player);
                 new_world.send_center_chunk(&player).await;
+
+                // Register player in `new_world.players` ONLY after CRespawn, CGameEvent(StartWaitingChunks),
+                // CCenterChunk, and the initial center chunk have been queued, so concurrent `world.tick()`
+                // cannot send chunks before CRespawn wipes the client's chunk cache.
+                new_world.players.rcu(|current_list| {
+                    let mut new_list = (**current_list).clone();
+                    new_list.push(player.clone());
+                    new_list
+                });
+                new_world.add_arriving_player(&player);
 
                 player.request_teleport(position, yaw, pitch);
 
