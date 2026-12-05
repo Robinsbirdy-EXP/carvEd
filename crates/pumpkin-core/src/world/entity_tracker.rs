@@ -420,8 +420,9 @@ impl TrackedEntity {
 
     fn broadcast_to_player(&self, player: &Player) -> bool {
         self.entity.get_player().is_none_or(|target_player| {
-            player.gamemode.load() == GameMode::Spectator
-                || target_player.gamemode.load() != GameMode::Spectator
+            player.can_see(&target_player.gameprofile.id)
+                && (player.gamemode.load() == GameMode::Spectator
+                    || target_player.gamemode.load() != GameMode::Spectator)
         })
     }
 
@@ -1274,6 +1275,19 @@ impl EntityTracker {
         let player_id = player.get_entity().entity_id;
         if let Some(tracked) = self.entity_map.get(&player_id) {
             tracked.pos_dirty.store(true, Relaxed);
+        }
+    }
+
+    /// Immediately refreshes entity-tracker visibility of `target_entity_id` for `viewer`
+    /// (sends `CRemoveEntities` when hidden or spawns the entity when shown).
+    pub fn update_player_visibility(
+        &self,
+        viewer: &Arc<Player>,
+        target_entity_id: i32,
+        world: &World,
+    ) {
+        if let Some(tracked) = self.entity_map.get(&target_entity_id) {
+            tracked.update_player(viewer, world);
         }
     }
 

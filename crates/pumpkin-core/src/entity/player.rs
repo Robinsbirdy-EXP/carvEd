@@ -4801,17 +4801,43 @@ impl Player {
     }
 
     pub fn hide_player(&self, other_id: uuid::Uuid) {
-        self.hidden_players
+        let inserted = self
+            .hidden_players
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(other_id);
+        if inserted {
+            let world = self.world();
+            if let Some(viewer_arc) = world.get_player_by_uuid(self.gameprofile.id)
+                && let Some(other_arc) = world.get_player_by_uuid(other_id)
+            {
+                world.entity_tracker.update_player_visibility(
+                    &viewer_arc,
+                    other_arc.get_entity().entity_id,
+                    &world,
+                );
+            }
+        }
     }
 
     pub fn show_player(&self, other_id: uuid::Uuid) {
-        self.hidden_players
+        let removed = self
+            .hidden_players
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&other_id);
+        if removed {
+            let world = self.world();
+            if let Some(viewer_arc) = world.get_player_by_uuid(self.gameprofile.id)
+                && let Some(other_arc) = world.get_player_by_uuid(other_id)
+            {
+                world.entity_tracker.update_player_visibility(
+                    &viewer_arc,
+                    other_arc.get_entity().entity_id,
+                    &world,
+                );
+            }
+        }
     }
 
     pub fn can_see(&self, other_id: &uuid::Uuid) -> bool {
