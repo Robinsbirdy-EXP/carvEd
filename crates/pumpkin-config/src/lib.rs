@@ -216,6 +216,11 @@ pub struct BasicConfiguration {
     pub favicon_path: Option<String>,
     /// The default level name
     pub default_level_name: String,
+    /// Whether to load the default Overworld/Nether/End worlds on server startup.
+    /// Set to `false` for pure CoW/plugin-managed hub or minigame servers so the default
+    /// `world` is never loaded into RAM.
+    #[serde(default = "default_load_default_worlds")]
+    pub load_default_worlds: bool,
     /// Whether chat messages should be signed or not.
     pub allow_chat_reports: bool,
     /// Whether to enable the whitelist.
@@ -253,6 +258,7 @@ impl Default for BasicConfiguration {
             use_favicon: true,
             favicon_path: None,
             default_level_name: "world".to_string(),
+            load_default_worlds: true,
             allow_chat_reports: false,
             white_list: false,
             enforce_whitelist: false,
@@ -262,6 +268,10 @@ impl Default for BasicConfiguration {
             initial_disabled_packs: Vec::new(),
         }
     }
+}
+
+const fn default_load_default_worlds() -> bool {
+    true
 }
 
 impl BasicConfiguration {

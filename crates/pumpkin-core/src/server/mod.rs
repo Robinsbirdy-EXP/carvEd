@@ -228,12 +228,15 @@ impl Server {
                     world_path.display(),
                     basic_config.seed.0 as i64
                 );
-                let overworld_gen = pumpkin_world::generation::generator::VanillaGenerator::new(
-                    basic_config.seed,
-                    Dimension::OVERWORLD,
-                );
-                let mut default_data =
-                    LevelData::from_world_generator(basic_config.seed, &overworld_gen);
+                let mut default_data = if basic_config.load_default_worlds {
+                    let overworld_gen = pumpkin_world::generation::generator::VanillaGenerator::new(
+                        basic_config.seed,
+                        Dimension::OVERWORLD,
+                    );
+                    LevelData::from_world_generator(basic_config.seed, &overworld_gen)
+                } else {
+                    LevelData::default(basic_config.seed)
+                };
                 if basic_config.hardcore {
                     default_data.difficulty = Difficulty::Hard;
                     default_data.difficulty_locked = true;
@@ -477,37 +480,43 @@ impl Server {
         )?;
 
         let mut worlds_vec = Vec::new();
-        for dim in &server.dimensions {
+        if server.basic_config.load_default_worlds {
+            for dim in &server.dimensions {
+                info!(
+                    "Loading {}",
+                    TextComponent::text(dim.minecraft_name.to_string())
+                        .color_named(NamedColor::DarkGreen)
+                        .to_pretty_console()
+                );
+                let config = Arc::new(server.advanced_config.world.clone());
+                let dim = server
+                    .datapack_manager
+                    .with_dimension_type_attributes(dim.clone());
+                let generator = dimensions
+                    .get(dim.minecraft_name)
+                    .map(|definition| &definition.generator);
+                let level = Level::from_root_folder_with_generator(
+                    &config,
+                    world_path.clone(),
+                    seed,
+                    dim.clone(),
+                    generator,
+                );
+                let world = Arc::new(World::load(
+                    level.clone(),
+                    server.level_info.clone(),
+                    dim,
+                    block_registry.clone(),
+                    Arc::downgrade(&server),
+                ));
+                let portal: Arc<dyn WorldPortalExt> = Arc::new(WorldPortal(world.clone()));
+                level.world_portal.store(Arc::new(Some(portal)));
+                worlds_vec.push(world);
+            }
+        } else {
             info!(
-                "Loading {}",
-                TextComponent::text(dim.minecraft_name.to_string())
-                    .color_named(NamedColor::DarkGreen)
-                    .to_pretty_console()
+                "Skipping default world loading (load_default_worlds = false); worlds will be provided by plugins/CoW."
             );
-            let config = Arc::new(server.advanced_config.world.clone());
-            let dim = server
-                .datapack_manager
-                .with_dimension_type_attributes(dim.clone());
-            let generator = dimensions
-                .get(dim.minecraft_name)
-                .map(|definition| &definition.generator);
-            let level = Level::from_root_folder_with_generator(
-                &config,
-                world_path.clone(),
-                seed,
-                dim.clone(),
-                generator,
-            );
-            let world = Arc::new(World::load(
-                level.clone(),
-                server.level_info.clone(),
-                dim,
-                block_registry.clone(),
-                Arc::downgrade(&server),
-            ));
-            let portal: Arc<dyn WorldPortalExt> = Arc::new(WorldPortal(world.clone()));
-            level.world_portal.store(Arc::new(Some(portal)));
-            worlds_vec.push(world);
         }
 
         // TODO: Refactor startup to share the resolved Overworld generator with these callbacks
@@ -942,10 +951,15 @@ impl Server {
     ///
     /// You still have to spawn the `Player` in a `World` to let them join and make them visible.
     fn load_player_world(
-        &self,
+        self: &Arc<Self>,
         id: &uuid::Uuid,
     ) -> Option<(Arc<World>, Option<pumpkin_nbt::compound::NbtCompound>)> {
-        let first_world = self.worlds.load().first().cloned()?;
+        let first_world = self
+            .worlds
+            .load()
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.create_cow_world("void".to_string(), Dimension::OVERWORLD));
         let Ok(Some(data)) = self.player_data_storage.load_data(id) else {
             return Some((first_world, None));
         };
