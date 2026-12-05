@@ -91,7 +91,11 @@ mod resource_with {
         type Internal = Arc<World>;
     }
     impl FromResource for plugin::world::Chunk {
-        type Internal = (Arc<World>, Weak<pumpkin_world::chunk::ChunkData>);
+        type Internal = (
+            Arc<World>,
+            pumpkin_util::math::vector2::Vector2<i32>,
+            Weak<pumpkin_world::chunk::ChunkData>,
+        );
     }
     impl FromResource for plugin::world::WorldBorder {
         type Internal = Arc<World>;
