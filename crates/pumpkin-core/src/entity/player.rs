@@ -3631,17 +3631,19 @@ impl Player {
         self.tick_fall_flying();
         // Vanilla updates pose in PlayerEntity#tick after super.tick().
         self.update_player_pose();
-        self.check_inventory_advancements();
-        if self.tick_counter.load(Ordering::Relaxed) % 20 == 0 {
-            self.trigger_advancement(
-                crate::entity::player::advancement::trigger::AdvancementTrigger::Location,
-            );
-            self.trigger_advancement(
-                crate::entity::player::advancement::trigger::AdvancementTrigger::Tick,
-            );
-        }
-        if let Ok(mut adv) = self.advancements.try_lock() {
-            adv.flush_dirty(self, true);
+        if server.advanced_config.advancement.enabled {
+            self.check_inventory_advancements();
+            if self.tick_counter.load(Ordering::Relaxed) % 20 == 0 {
+                self.trigger_advancement(
+                    crate::entity::player::advancement::trigger::AdvancementTrigger::Location,
+                );
+                self.trigger_advancement(
+                    crate::entity::player::advancement::trigger::AdvancementTrigger::Tick,
+                );
+            }
+            if let Ok(mut adv) = self.advancements.try_lock() {
+                adv.flush_dirty(self, true);
+            }
         }
 
         // experience handling
