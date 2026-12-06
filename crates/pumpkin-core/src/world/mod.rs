@@ -1820,14 +1820,16 @@ impl World {
                 player.push_entities();
             }
         }
+        let entities_to_tick = self.entities.load();
         // One player after another, before entities move, like vanilla `doTick` after the
-        // level tick
-        for player in players.iter() {
-            touch_entities(self, player);
+        // level tick (skip completely when no non-player entities exist in this world).
+        if !entities_to_tick.is_empty() {
+            for player in players.iter() {
+                touch_entities(self, player);
+            }
         }
         let player_elapsed = t_players.elapsed();
 
-        let entities_to_tick = self.entities.load();
         let entity_count = entities_to_tick.len();
         let active_chunks = self
             .active_chunks
@@ -1960,7 +1962,9 @@ impl World {
         for player in players.iter() {
             player.send_velocity_changes();
         }
+        let t_tracker = std::time::Instant::now();
         self.entity_tracker.update_all(self);
+        let tracker_elapsed = t_tracker.elapsed();
 
         let mut block_entities: Vec<Arc<dyn BlockEntity>> = Vec::new();
         if self.block_entities.len() < active_chunks.len() {
@@ -2001,7 +2005,7 @@ impl World {
         let total_elapsed = start.elapsed();
         if total_elapsed.as_millis() > 50 {
             debug!(
-                "Slow Tick [{}ms]: Packets: {:?} | Chunks: {:?} | Players({}): {:?} | Entities({}): {:?} | Block Entities({}): {:?}",
+                "Slow Tick [{}ms]: Packets: {:?} | Chunks: {:?} | Players({}): {:?} | Entities({}): {:?} | Tracker: {:?} | Block Entities({}): {:?}",
                 total_elapsed.as_millis(),
                 packet_elapsed,
                 chunk_elapsed,
@@ -2009,6 +2013,7 @@ impl World {
                 player_elapsed,
                 entity_count,
                 entity_elapsed,
+                tracker_elapsed,
                 block_entity_count,
                 block_entity_elapsed,
             );
