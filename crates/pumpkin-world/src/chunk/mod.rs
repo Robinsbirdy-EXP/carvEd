@@ -581,7 +581,7 @@ impl ChunkSections {
     /// whole column pays it per step for one and the same chunk, which for a full-height
     /// scan is a few hundred lock round trips that all protect the same data. Taking the
     /// guard once and indexing inside is the same work minus the lock traffic.
-    pub fn with_blocks<R>(&self, f: impl FnOnce(&[BlockPalette]) -> R) -> R {
+    pub fn with_blocks<R>(&self, f: impl FnOnce(&[std::sync::Arc<BlockPalette>]) -> R) -> R {
         let sections = self
             .block_sections
             .read()
@@ -1071,7 +1071,12 @@ impl ChunkData {
                 .enumerate()
                 .rev()
                 .filter(|(_, section)| !section.has_only_air())
-                .map(|(index, section)| (min_y + (index * BlockPalette::SIZE) as i32, section))
+                .map(|(index, section)| {
+                    (
+                        min_y + (index * BlockPalette::SIZE) as i32,
+                        section.as_ref(),
+                    )
+                })
                 .collect();
 
             for (x, z) in columns {
