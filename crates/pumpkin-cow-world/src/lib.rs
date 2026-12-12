@@ -97,6 +97,7 @@ impl TemplateChunk {
             z: pos.y,
             block_ticks: ChunkTickScheduler::default(),
             fluid_ticks: ChunkTickScheduler::default(),
+            block_entity_snapshot_revision: AtomicU64::new(0),
             pending_block_entities: std::sync::Mutex::new(FxHashMap::default()),
             light_engine: std::sync::Mutex::new(ChunkLight::default()),
             light_populated: AtomicBool::new(true),
@@ -105,7 +106,9 @@ impl TemplateChunk {
             dirty: AtomicBool::new(false),
             inhabited_time: AtomicU64::new(0),
             custom_data: std::sync::Mutex::new(NbtCompound::new()),
+            sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
             preserved_tags: std::sync::Mutex::new(NbtCompound::new()),
+            structure_spawn_bounds: std::sync::OnceLock::new(),
         });
         Self {
             pos,
@@ -213,6 +216,7 @@ impl TemplateChunk {
             z: pos.y,
             block_ticks: ChunkTickScheduler::default(),
             fluid_ticks: ChunkTickScheduler::default(),
+            block_entity_snapshot_revision: AtomicU64::new(0),
             pending_block_entities: std::sync::Mutex::new(block_entities.clone()),
             light_engine: std::sync::Mutex::new(light_engine),
             light_populated: AtomicBool::new(chunk.light_populated.load(Ordering::Relaxed)),
@@ -221,7 +225,9 @@ impl TemplateChunk {
             dirty: AtomicBool::new(false),
             inhabited_time: AtomicU64::new(0),
             custom_data: std::sync::Mutex::new(NbtCompound::new()),
+            sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
             preserved_tags: std::sync::Mutex::new(NbtCompound::new()),
+            structure_spawn_bounds: std::sync::OnceLock::new(),
         });
 
         Self {
@@ -340,6 +346,7 @@ impl ActiveChunk {
             z: self.pos.y,
             block_ticks: ChunkTickScheduler::default(),
             fluid_ticks: ChunkTickScheduler::default(),
+            block_entity_snapshot_revision: AtomicU64::new(0),
             pending_block_entities: std::sync::Mutex::new((*self.block_entities).clone()),
             light_engine: std::sync::Mutex::new(light_engine),
             light_populated: AtomicBool::new(light_populated),
@@ -348,7 +355,9 @@ impl ActiveChunk {
             dirty: AtomicBool::new(self.dirty),
             inhabited_time: AtomicU64::new(0),
             custom_data: std::sync::Mutex::new(NbtCompound::new()),
+            sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
             preserved_tags: std::sync::Mutex::new(NbtCompound::new()),
+            structure_spawn_bounds: std::sync::OnceLock::new(),
         });
 
         self.live_chunk = Some(Arc::clone(&chunk_data));

@@ -49,6 +49,12 @@ use tokio_util::task::TaskTracker;
 pub type SyncChunk = Arc<ChunkData>;
 pub type SyncEntityChunk = Arc<ChunkEntityData>;
 
+/// Flushes world-owned chunk state (such as live block entities) into `chunk`
+/// immediately before it is persisted or unloaded.
+pub trait ChunkSaveHook: Send + Sync {
+    fn before_chunk_save(&self, chunk: &ChunkData, unloading: bool);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadedChunkChange {
     Loaded(Vector2<i32>),
@@ -83,6 +89,7 @@ pub struct Level {
     pub seed: Seed,
     pub world_portal: ArcSwap<Option<Arc<dyn WorldPortalExt>>>,
     pub cow_backend: ArcSwap<Option<Arc<dyn CoWBackend>>>,
+    pub chunk_save_hook: ArcSwap<Option<Weak<dyn ChunkSaveHook>>>,
     pub level_folder: Arc<LevelFolder>,
     pub lighting_config: LightingEngineConfig,
 
@@ -177,6 +184,7 @@ impl Level {
         dimension: Dimension,
         generator: Option<&Generator>,
     ) -> Arc<Self> {
+        crate::chunk::io::init_io_pool(level_config.chunk_io_threads);
         let (namespace, name) = match dimension.minecraft_name.split_once(':') {
             Some((ns, n)) => (ns, n),
             None => ("minecraft", dimension.minecraft_name),
@@ -252,8 +260,6 @@ impl Level {
             }
         }
 
-        let dim_min_y = dimension.min_y;
-        let dim_height = dimension.height;
         let seed = Seed(seed as u64);
         let world_gen: Arc<WorldGenerator> = Arc::from(get_world_gen_with_all_settings(
             seed,
@@ -321,10 +327,11 @@ impl Level {
             seed,
             world_portal: ArcSwap::new(Arc::new(None)),
             cow_backend: ArcSwap::new(Arc::new(None)),
+            chunk_save_hook: ArcSwap::new(Arc::new(None)),
             world_gen: ArcSwap::new(world_gen),
             level_folder,
             lighting_config: level_config.lighting,
-            light_engine: DynamicLightEngine::new(dim_min_y, dim_min_y + dim_height),
+            light_engine: DynamicLightEngine::new(),
             chunk_saver,
             entity_saver,
             schedule_tick_counts: AtomicU64::new(0),
@@ -381,8 +388,6 @@ impl Level {
             poi_folder: root_folder.join("poi"),
         };
 
-        let dim_min_y = dimension.min_y;
-        let dim_height = dimension.height;
         let seed = Seed(seed as u64);
         let world_gen: Arc<WorldGenerator> = Arc::new(WorldGenerator::Flat(Box::new(
             crate::generation::generator::flat::FlatGenerator::new(
@@ -421,10 +426,11 @@ impl Level {
             seed,
             world_portal: ArcSwap::new(Arc::new(None)),
             cow_backend: ArcSwap::new(Arc::new(None)),
+            chunk_save_hook: ArcSwap::new(Arc::new(None)),
             world_gen: ArcSwap::new(world_gen),
             level_folder: Arc::new(level_folder),
             lighting_config: level_config.lighting,
-            light_engine: DynamicLightEngine::new(dim_min_y, dim_min_y + dim_height),
+            light_engine: DynamicLightEngine::new(),
             chunk_saver,
             entity_saver,
             schedule_tick_counts: AtomicU64::new(0),
@@ -463,6 +469,14 @@ impl Level {
         );
 
         level_ref
+    }
+
+    pub(crate) fn chunk_save_hook(&self) -> Option<Arc<dyn ChunkSaveHook>> {
+        self.chunk_save_hook
+            .load()
+            .as_ref()
+            .as_ref()
+            .and_then(Weak::upgrade)
     }
 
     pub fn set_world_gen(&self, generator: Arc<WorldGenerator>) {
@@ -591,6 +605,12 @@ impl Level {
 
         self.write_entity_chunks(chunks_to_write).await;
 
+        self.flush_all_regions().await;
+    }
+
+    /// Syncs block and entity region files and closes those with no pending I/O.
+    pub async fn flush_all_regions(&self) {
+        let world_id = self.level_folder.root_folder.display();
         info!("Flushing chunk data to disk for {}...", world_id);
         self.chunk_saver.flush_all().await;
         info!("Flushing entity data to disk for {}...", world_id);
@@ -1092,6 +1112,11 @@ impl Level {
         }
     }
 
+    #[must_use]
+    pub fn biome_zoom_seed(&self) -> i64 {
+        crate::biome::hash_seed(self.seed.0)
+    }
+
     pub fn get_block_state(&self, position: &BlockPos) -> BlockStateId {
         let (chunk_coordinate, relative) = position.chunk_and_chunk_relative_position();
         let id = self
@@ -1240,6 +1265,40 @@ impl Level {
             )
         });
         Biome::from_id(id.flatten().unwrap_or(0)).unwrap_or(&Biome::THE_VOID)
+    }
+
+    pub fn with_structure_spawn_bounds<R>(
+        &self,
+        position: &BlockPos,
+        f: impl FnOnce(&[crate::chunk::ChunkStructureBounds]) -> R,
+    ) -> Option<R> {
+        let chunk_pos = position.chunk_position();
+        let chunk = self.loaded_chunks.get(&chunk_pos)?.value().clone();
+        let bounds = chunk.structure_spawn_bounds.get_or_init(|| {
+            let world_gen = self.world_gen.load();
+            let crate::generation::generator::WorldGenerator::Noise(noise_gen) = &**world_gen
+            else {
+                return Box::new([]);
+            };
+            let references = crate::ProtoChunk::structure_references_in_chunk(
+                noise_gen,
+                chunk.x,
+                chunk.z,
+                chunk.section.min_y,
+                (chunk.section.count * crate::chunk::palette::BlockPalette::SIZE) as u16,
+                |key| {
+                    !pumpkin_data::structures::Structure::get(&key)
+                        .spawn_overrides
+                        .is_empty()
+                },
+            );
+            crate::chunk::ChunkStructureBounds::from_collectors(
+                chunk.x,
+                chunk.z,
+                references.iter().map(|(k, col)| (*k, col.as_ref())),
+            )
+        });
+        Some(f(bounds))
     }
 
     pub fn get_entity_chunk_sync(&self, pos: &Vector2<i32>) -> Option<SyncEntityChunk> {
