@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use pumpkin_data::translation;
+use pumpkin_protocol::PositionFlag;
 use pumpkin_protocol::bedrock::client::CMovePlayer;
 use pumpkin_protocol::java::client::play::{
     CEntityPositionSync, CHeadRot, CPlayerPosition, CSetCamera, CUpdateEntityPos,
@@ -145,6 +146,37 @@ impl Player {
         }}
     }
 
+    /// Snap the client's position back while preserving their current look direction
+    /// (via relative `YRot`/`XRot` flags on Java 1.8+), so movement-locked players can
+    /// freely look around and click holographic UI buttons without camera jerks.
+    pub fn reject_client_move_keep_look(&self) {
+        let entity = self.get_entity();
+        let position = entity.pos.load();
+        let teleport_id = self.teleport_id_count.fetch_add(1, Ordering::Relaxed) + 1;
+        match self.client.as_ref() {
+            ClientPlatform::Java(client)
+                if client.version.load() >= pumpkin_util::version::JavaMinecraftVersion::V_1_8 =>
+            {
+                if client.version.load() >= pumpkin_util::version::JavaMinecraftVersion::V_1_9 {
+                    *self
+                        .awaiting_teleport
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some((teleport_id.into(), position));
+                }
+                self.try_send_client_packet(&CPlayerPosition::new(
+                    teleport_id.into(),
+                    position,
+                    Vector3::new(0.0, 0.0, 0.0),
+                    0.0,
+                    0.0,
+                    vec![PositionFlag::YRot, PositionFlag::XRot],
+                ));
+            }
+            _ => self.reject_client_move(),
+        }
+    }
+
     /// Snap the client back. Vanilla `ServerGamePacketListenerImpl.teleport` used when a move is refused.
     pub fn reject_client_move(&self) {
         let entity = self.get_entity();
@@ -230,8 +262,12 @@ impl Player {
 
         if self.is_movement_locked.load(Ordering::Relaxed) {
             self.apply_and_broadcast_look(requested);
-            self.reject_client_move();
-            return ClientMoveOutcome::Rejected;
+            let moved_pos = target.is_some_and(|pos| (pos - last_pos).length_squared() > 1e-6);
+            if moved_pos {
+                self.reject_client_move_keep_look();
+                return ClientMoveOutcome::Rejected;
+            }
+            return ClientMoveOutcome::Applied;
         }
 
         if entity.has_vehicle() {

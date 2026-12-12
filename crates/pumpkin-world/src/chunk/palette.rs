@@ -1102,7 +1102,40 @@ impl BlockPalette {
         }
     }
 
-    pub(crate) fn read_pump_binary(buf: &mut &[u8]) -> Result<Self, super::ChunkParsingError> {
+    /// Minecraft `26.3` (`WORLD_DATA_VERSION == 5023`) -> `26.4` (`5136`) exact `BlockStateId`
+    /// offset ranges `(old_start, old_end, delta)` so `.pump` chunks saved on `26.3` load with
+    /// valid `26.4` block states instead of shifted numeric IDs.
+    const PUMP_DATA_VERSION_26_3: i32 = 5023;
+    const REMAP_26_3_TO_26_4: &[(u16, u16, i32)] = &[
+        (0, 8598, 0),
+        (8599, 8632, 411),
+        (8633, 8633, 414),
+        (8634, 14761, 413),
+        (14762, 16825, 825),
+        (16826, 26759, 829),
+        (26760, 30517, 841),
+        (30518, 31138, 2076),
+        (31139, 33565, 2077),
+        (33566, 35722, 2117),
+    ];
+
+    #[inline]
+    fn decode_pump_block_state_id(raw_id: u16, data_version: i32) -> BlockStateId {
+        let mapped = if data_version == Self::PUMP_DATA_VERSION_26_3 {
+            Self::REMAP_26_3_TO_26_4
+                .iter()
+                .find(|&&(start, end, _)| raw_id >= start && raw_id <= end)
+                .map_or(raw_id, |&(_, _, delta)| (i32::from(raw_id) + delta) as u16)
+        } else {
+            raw_id
+        };
+        BlockStateId::new_or_air(mapped)
+    }
+
+    pub(crate) fn read_pump_binary(
+        buf: &mut &[u8],
+        data_version: i32,
+    ) -> Result<Self, super::ChunkParsingError> {
         use bytes::Buf;
 
         if !buf.has_remaining() {
@@ -1117,7 +1150,10 @@ impl BlockPalette {
                         "Unexpected EOF reading homogeneous block palette".into(),
                     ));
                 }
-                Ok(Self::Homogeneous(BlockStateId::new_or_air(buf.get_u16())))
+                Ok(Self::Homogeneous(Self::decode_pump_block_state_id(
+                    buf.get_u16(),
+                    data_version,
+                )))
             }
             1 => {
                 if buf.remaining() < 2 {
@@ -1135,7 +1171,10 @@ impl BlockPalette {
                 }
                 let mut palette = Vec::with_capacity(palette_len);
                 for _ in 0..palette_len {
-                    palette.push(BlockStateId::new_or_air(buf.get_u16()));
+                    palette.push(Self::decode_pump_block_state_id(
+                        buf.get_u16(),
+                        data_version,
+                    ));
                     buf.advance(2);
                 }
                 if palette_len == 1 {
@@ -1169,7 +1208,7 @@ impl BlockPalette {
                 let mut cube =
                     Box::new([[[BlockStateId::AIR; Self::SIZE]; Self::SIZE]; Self::SIZE]);
                 for slot in cube.as_flattened_mut().as_flattened_mut() {
-                    *slot = BlockStateId::new_or_air(buf.get_u16());
+                    *slot = Self::decode_pump_block_state_id(buf.get_u16(), data_version);
                 }
                 Ok(Self::from_cube(cube))
             }
