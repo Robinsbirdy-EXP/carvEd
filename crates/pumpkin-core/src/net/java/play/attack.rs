@@ -11,11 +11,6 @@ impl JavaClient {
         let player_entity = &player.get_entity();
         let world = player_entity.world.load_full();
 
-        let config = &server.advanced_config.pvp;
-        if !config.enabled {
-            return;
-        }
-
         if entity_id.0 == player.entity_id() {
             self.try_kick(&TextComponent::translate_cross(
                 translation::java::MULTIPLAYER_DISCONNECT_INVALID_ENTITY_ATTACKED,
@@ -31,13 +26,30 @@ impl JavaClient {
             .map(|p| Arc::clone(p) as Arc<dyn EntityBase>)
             .or_else(|| world.get_entity_by_id(entity_id.0));
         let Some(target) = target else {
-            self.try_kick(&TextComponent::translate_cross(
-                translation::java::MULTIPLAYER_DISCONNECT_INVALID_ENTITY_ATTACKED,
-                translation::java::MULTIPLAYER_DISCONNECT_INVALID_ENTITY_ATTACKED,
-                [],
-            ));
+            send_cancellable_blocking! {{
+                server;
+                PlayerInteractUnknownEntityEvent::new(player, entity_id.0, ActionType::Attack);
+
+                'after: {
+                    error!(
+                        "Player id {} attacked entity id {}, which was not found.",
+                        player.entity_id(),
+                        event.entity_id
+                    );
+                    self.try_kick(&TextComponent::translate_cross(
+                        translation::java::MULTIPLAYER_DISCONNECT_INVALID_ENTITY_ATTACKED,
+                        translation::java::MULTIPLAYER_DISCONNECT_INVALID_ENTITY_ATTACKED,
+                        [],
+                    ));
+                }
+            }}
             return;
         };
+
+        let config = &server.advanced_config.pvp;
+        if !config.enabled {
+            return;
+        }
         if !player.can_interact_with_entity(target.as_ref(), 1.0) {
             return;
         }
